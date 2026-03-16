@@ -1,365 +1,510 @@
-// Wir warten, bis die gesamte Seite geladen ist, bevor wir unser Skript ausführen.
+// LexiNote – Claude Edition
+// Transkription via Deepgram (chunk-basiert, server-seitig), KI via Claude API.
+// iOS-kompatibel, robuste Fehlerbehandlung, automatische Wiederholung, localStorage-Backup.
+
 document.addEventListener('DOMContentLoaded', () => {
 
-    // --- 1. Alle DOM-Elemente an einem Ort definieren ---
-    const startBtn = document.getElementById('startBtn');
-    const stopBtn = document.getElementById('stopBtn');
-    const transcriptPre = document.getElementById('transcriptText');
-    const summarizeBtn = document.getElementById('summarizeBtn');
+    // ── DOM-Elemente ──────────────────────────────────────────────────────────
+    const startBtn          = document.getElementById('startBtn');
+    const stopBtn           = document.getElementById('stopBtn');
+    const transcriptPre     = document.getElementById('transcriptText');
+    const transcriptContainer = document.getElementById('transcriptContainer');
+    const summarizeBtn      = document.getElementById('summarizeBtn');
     const saveTranscriptBtn = document.getElementById('saveTranscriptBtn');
-    
-    // Q&A Elemente
-    const qaContainer = document.getElementById('qaContainer');
-    const qaToggle = document.getElementById('qaToggle');
+    const qaContainer       = document.getElementById('qaContainer');
+    const qaToggle          = document.getElementById('qaToggle');
+    const statusDot         = document.getElementById('statusDot');
+    const statusText        = document.getElementById('statusText');
+
+    // Model-Selectoren
+    const transcriptionModelSelect = document.getElementById('transcriptionModelSelect');
+    const aiModelSelect            = document.getElementById('aiModelSelect');
 
     // Zusammenfassungs-Modal
-    const summaryModal = document.getElementById('summaryModal');
+    const summaryModal         = document.getElementById('summaryModal');
     const summaryTextContainer = document.getElementById('summaryTextContainer');
-    const copySummaryBtn = document.getElementById('copySummaryBtn');
-    const summaryCloseBtn = summaryModal.querySelector('.close-btn');
+    const copySummaryBtn       = document.getElementById('copySummaryBtn');
+    const summaryCloseBtn      = summaryModal.querySelector('.close-btn');
 
     // Archiv-Modal
-    const archiveList = document.getElementById('archiveList');
-    const archiveViewModal = document.getElementById('archiveViewModal');
-    const archiveTitle = document.getElementById('archiveTitle');
-    const archiveText = document.getElementById('archiveText');
-    const customPrompt = document.getElementById('customPrompt');
-    const reSummarizeBtn = document.getElementById('reSummarizeBtn');
-    const diarizeBtn = document.getElementById('diarizeBtn'); // NEU
-    const archiveCloseBtn = archiveViewModal.querySelector('.close-btn');
+    const archiveList       = document.getElementById('archiveList');
+    const archiveViewModal  = document.getElementById('archiveViewModal');
+    const archiveTitle      = document.getElementById('archiveTitle');
+    const archiveText       = document.getElementById('archiveText');
+    const customPrompt      = document.getElementById('customPrompt');
+    const reSummarizeBtn    = document.getElementById('reSummarizeBtn');
+    const archiveCloseBtn   = archiveViewModal.querySelector('.close-btn');
 
-    // --- 2. Globale Variablen ---
-    let ws, audioContext, mediaStream, pcmNode;
+    // Dokument-Upload
+    const documentUploadInput = document.getElementById('documentUploadInput');
+    const uploadedDocsContainer = document.getElementById('uploadedDocsContainer');
+
+    // ── Zustand ───────────────────────────────────────────────────────────────
+    let mediaRecorder       = null;
+    let mediaStream         = null;
+    let audioChunks         = [];          // Für die finale Audioaufnahme (Archiv)
+    let isRecording         = false;
     let finalTranscriptSegments = [];
-    let currentDeltaText = '';
-    let mediaRecorder; // NEU: Für die Audioaufnahme
-    let audioChunks = []; // NEU: Speichert die Audio-Daten
+    let uploadedDocuments   = [];          // IDs der hochgeladenen Dokumente
+    let pendingChunks       = 0;           // Anzahl laufender Chunk-Requests
 
-    // --- 3. Kernfunktionen ---
+    // ── Einstellungen (persistiert via localStorage) ──────────────────────────
+    function getSetting(key, defaultVal) {
+        return localStorage.getItem('lexinote_' + key) || defaultVal;
+    }
+    function setSetting(key, val) {
+        localStorage.setItem('lexinote_' + key, val);
+    }
 
-    const updateTranscriptDisplay = () => {
-        transcriptPre.innerText = finalTranscriptSegments.join(' ') + ' ' + currentDeltaText;
-        transcriptPre.parentElement.scrollTop = transcriptPre.parentElement.scrollHeight;
-    };
+    // Modelle initialisieren
+    const defaultTranscriptionModel = (typeof DEFAULT_TRANSCRIPTION_MODEL !== 'undefined')
+        ? DEFAULT_TRANSCRIPTION_MODEL : 'nova-3';
+    const defaultAiModel = (typeof DEFAULT_AI_MODEL !== 'undefined')
+        ? DEFAULT_AI_MODEL : 'claude-sonnet-4-6';
 
-    startBtn.onclick = async () => {
-        // UI für einen neuen Lauf zurücksetzen
-        summarizeBtn.style.display = 'none';
-        saveTranscriptBtn.style.display = 'none';
-        saveTranscriptBtn.disabled = false;
-        saveTranscriptBtn.textContent = 'Transkript & Audio speichern';
-        qaContainer.innerHTML = '';
-        qaToggle.disabled = true;
-        
-        startBtn.disabled = true;
-        transcriptPre.innerText = '';
-        finalTranscriptSegments = [];
-        currentDeltaText = '';
-        audioChunks = []; // NEU: Audio-Chunks zurücksetzen
+    let transcriptionModel = getSetting('transcriptionModel', defaultTranscriptionModel);
+    let aiModel            = getSetting('aiModel', defaultAiModel);
+
+    if (transcriptionModelSelect) {
+        transcriptionModelSelect.value = transcriptionModel;
+        transcriptionModelSelect.addEventListener('change', () => {
+            transcriptionModel = transcriptionModelSelect.value;
+            setSetting('transcriptionModel', transcriptionModel);
+        });
+    }
+    if (aiModelSelect) {
+        aiModelSelect.value = aiModel;
+        aiModelSelect.addEventListener('change', () => {
+            aiModel = aiModelSelect.value;
+            setSetting('aiModel', aiModel);
+        });
+    }
+
+    // ── Status-Anzeige ────────────────────────────────────────────────────────
+    function setStatus(type, text) {
+        if (!statusDot || !statusText) return;
+        statusDot.className  = 'status-dot status-' + type;
+        statusText.textContent = text;
+    }
+
+    // ── localStorage-Backup ───────────────────────────────────────────────────
+    const LS_KEY = 'lexinote_live_transcript';
+
+    function saveToLocalStorage() {
+        try {
+            localStorage.setItem(LS_KEY, JSON.stringify({
+                segments:  finalTranscriptSegments,
+                timestamp: Date.now()
+            }));
+        } catch (e) { /* Speicher voll – ignorieren */ }
+    }
+
+    function loadFromLocalStorage() {
+        try {
+            const saved = localStorage.getItem(LS_KEY);
+            if (!saved) return false;
+            const data = JSON.parse(saved);
+            // Älter als 12 Stunden? Verwerfen.
+            if (Date.now() - data.timestamp > 12 * 60 * 60 * 1000) {
+                localStorage.removeItem(LS_KEY);
+                return false;
+            }
+            if (Array.isArray(data.segments) && data.segments.length > 0) {
+                finalTranscriptSegments = data.segments;
+                updateTranscriptDisplay();
+                setStatus('idle', 'Letztes Transkript wiederhergestellt (' + data.segments.length + ' Segmente)');
+                return true;
+            }
+        } catch (e) {}
+        return false;
+    }
+
+    // ── Transkript-Anzeige ────────────────────────────────────────────────────
+    function updateTranscriptDisplay() {
+        transcriptPre.innerText = finalTranscriptSegments.join(' ');
+        transcriptContainer.scrollTop = transcriptContainer.scrollHeight;
+    }
+
+    // ── Audio-Chunk senden (mit exponentialem Backoff) ────────────────────────
+    async function sendAudioChunk(blob, attempt = 0) {
+        if (!blob || blob.size < 512) return; // Zu kleine Chunks überspringen
+
+        pendingChunks++;
+        const formData = new FormData();
+        formData.append('audio', blob, 'chunk.' + (blob.type.includes('mp4') ? 'mp4' : 'webm'));
+        formData.append('model', transcriptionModel);
 
         try {
-            const res = await fetch('start_session.php', { method: 'POST' });
-            const data = await res.json();
-            if (data.error) { throw new Error(data.error + (data.details?.error?.message ? ` - ${data.details.error.message}` : '')); }
-            const token = data.token;
+            const response = await fetch('transcribe_chunk.php', {
+                method: 'POST',
+                body:   formData
+            });
 
-            mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
-            
-            // NEU: MediaRecorder initialisieren
-            mediaRecorder = new MediaRecorder(mediaStream, { mimeType: 'audio/webm' });
-            mediaRecorder.ondataavailable = event => {
-                if (event.data.size > 0) {
-                    audioChunks.push(event.data);
+            if (!response.ok) {
+                const errData = await response.json().catch(() => ({}));
+                throw new Error('HTTP ' + response.status + (errData.error ? ': ' + errData.error : ''));
+            }
+
+            const data = await response.json();
+            if (data.text && data.text.trim()) {
+                finalTranscriptSegments.push(data.text.trim());
+                saveToLocalStorage();
+                updateTranscriptDisplay();
+
+                // Fragen erkennen und an Claude weiterleiten
+                if (data.text.includes('?') && qaToggle && qaToggle.checked) {
+                    const context = finalTranscriptSegments.slice(-8).join(' ');
+                    getAnswerForQuestion(data.text.trim(), context);
                 }
-            };
-            mediaRecorder.start(); // Aufnahme starten
+            }
+        } catch (err) {
+            console.warn('Chunk-Fehler (Versuch ' + (attempt + 1) + '):', err.message);
+            if (attempt < 3) {
+                const delay = Math.pow(2, attempt) * 1500; // 1.5s, 3s, 6s
+                await new Promise(r => setTimeout(r, delay));
+                await sendAudioChunk(blob, attempt + 1);
+            } else {
+                console.error('Chunk nach 4 Versuchen aufgegeben – Segment verloren.');
+                setStatus('error', 'Transkriptions-Fehler (Chunk verloren)');
+            }
+        } finally {
+            pendingChunks--;
+            // Wenn alle Chunks verarbeitet sind, Status aktualisieren
+            if (isRecording && pendingChunks === 0) {
+                setStatus('recording', 'Aufnahme läuft');
+            }
+        }
+    }
 
-            const wsUrl = "wss://api.openai.com/v1/realtime?intent=transcription";
-            const wsProtocols = ["realtime", `openai-insecure-api-key.${token}`, "openai-beta.realtime-v1"];
-            ws = new WebSocket(wsUrl, wsProtocols);
+    // ── Aufnahme starten ──────────────────────────────────────────────────────
+    startBtn.onclick = async () => {
+        // UI zurücksetzen
+        summarizeBtn.style.display    = 'none';
+        saveTranscriptBtn.style.display = 'none';
+        saveTranscriptBtn.disabled    = false;
+        saveTranscriptBtn.textContent = 'Transkript & Audio speichern';
+        qaContainer.innerHTML         = '';
+        transcriptPre.innerText       = '';
+        finalTranscriptSegments       = [];
+        audioChunks                   = [];
+        uploadedDocuments             = [];
+        if (uploadedDocsContainer) uploadedDocsContainer.innerHTML = '';
+        localStorage.removeItem(LS_KEY);
 
-            ws.onopen = () => {
-                console.log("WebSocket-Verbindung zu OpenAI geöffnet. ✅");
-                stopBtn.disabled = false;
-                qaToggle.disabled = false;
-                initAudioStreaming();
-            };
-        
-            ws.onmessage = ({ data }) => {
-                try {
-                    const msg = JSON.parse(data);
-                    if (msg.type === 'conversation.item.input_audio_transcription.completed') {
-                        const final = msg.transcript?.trim();
-                        if (final) {
-                            finalTranscriptSegments.push(final);
-                            if (final.includes('?') && qaToggle.checked) {
-                                getAnswerForQuestion(final);
-                            }
-                        }
-                        currentDeltaText = '';
-                    } else if (msg.type === 'conversation.item.input_audio_transcription.delta') {
-                        currentDeltaText = msg.delta || '';
-                    }
-                    updateTranscriptDisplay();
-                } catch (e) { console.error("Fehler beim Verarbeiten der Server-Nachricht:", e, data); }
-            };
+        startBtn.disabled = true;
+        setStatus('connecting', 'Mikrofon wird geöffnet…');
 
-            ws.onclose = (event) => { console.log(`WebSocket geschlossen: Code ${event.code}`); cleanup(); };
-            ws.onerror = (err) => { console.error('WebSocket Fehler:', err); cleanup(); };
-        } catch (err) { alert(`Fehler beim Starten der Session: ${err.message}`); cleanup(); }
+        try {
+            mediaStream = await navigator.mediaDevices.getUserMedia({
+                audio: {
+                    channelCount:      1,
+                    echoCancellation:  true,
+                    noiseSuppression:  true,
+                    autoGainControl:   true,
+                },
+                video: false
+            });
+        } catch (err) {
+            alert('Mikrofon-Zugriff verweigert: ' + err.message);
+            startBtn.disabled = false;
+            setStatus('idle', 'Bereit');
+            return;
+        }
+
+        // MIME-Typ bestimmen: iOS Safari → audio/mp4, alle anderen → audio/webm
+        let mimeType = 'audio/webm;codecs=opus';
+        if (!MediaRecorder.isTypeSupported(mimeType)) {
+            mimeType = MediaRecorder.isTypeSupported('audio/webm') ? 'audio/webm' : 'audio/mp4';
+        }
+
+        try {
+            mediaRecorder = new MediaRecorder(mediaStream, { mimeType });
+        } catch (e) {
+            // Fallback ohne expliziten MIME-Typ (Browser wählt selbst)
+            mediaRecorder = new MediaRecorder(mediaStream);
+        }
+
+        // Jeder Chunk wird sofort an den Server geschickt
+        mediaRecorder.ondataavailable = async (event) => {
+            if (event.data && event.data.size > 0) {
+                audioChunks.push(event.data); // Für Archiv-Speicherung
+                setStatus('processing', 'Transkribiere…');
+                await sendAudioChunk(event.data);
+            }
+        };
+
+        mediaRecorder.onerror = (event) => {
+            console.error('MediaRecorder-Fehler:', event.error);
+            setStatus('error', 'Aufnahme-Fehler: ' + (event.error?.message || 'Unbekannt'));
+        };
+
+        mediaRecorder.onstart = () => {
+            isRecording = true;
+            stopBtn.disabled  = false;
+            qaToggle.disabled = false;
+            setStatus('recording', 'Aufnahme läuft');
+        };
+
+        mediaRecorder.onstop = () => {
+            isRecording = false;
+        };
+
+        // Alle 5 Sekunden einen Chunk erzeugen und senden
+        mediaRecorder.start(5000);
     };
 
-    const cleanup = () => {
-        if (ws) { ws.close(1000); }
-        if (mediaStream) { mediaStream.getTracks().forEach(t => t.stop()); }
-        if (pcmNode) { pcmNode.disconnect(); }
-        if (audioContext && audioContext.state !== 'closed') { audioContext.close(); }
+    // ── Aufnahme stoppen ──────────────────────────────────────────────────────
+    stopBtn.onclick = () => cleanup();
 
-        // NEU: Aufnahme stoppen
-        if (mediaRecorder && mediaRecorder.state === 'recording') {
+    function cleanup() {
+        isRecording = false;
+
+        if (mediaRecorder && mediaRecorder.state !== 'inactive') {
             mediaRecorder.stop();
+        }
+        if (mediaStream) {
+            mediaStream.getTracks().forEach(t => t.stop());
+            mediaStream = null;
         }
 
         startBtn.disabled = false;
-        stopBtn.disabled = true;
+        stopBtn.disabled  = true;
         qaToggle.disabled = true;
-        console.log("Session bereinigt.");
+
         if (finalTranscriptSegments.length > 0) {
-            summarizeBtn.style.display = 'inline-block';
+            summarizeBtn.style.display    = 'inline-block';
             saveTranscriptBtn.style.display = 'inline-block';
+            setStatus('idle', 'Aufnahme beendet – ' + finalTranscriptSegments.length + ' Segmente');
+        } else {
+            setStatus('idle', 'Bereit');
         }
-        loadArchive(); 
-    };
 
-    stopBtn.onclick = cleanup;
-
-    function initAudioStreaming() {
-        audioContext = new AudioContext({ sampleRate: 16000 });
-        audioContext.audioWorklet.addModule('pcmWorklet.js').then(() => {
-            const source = audioContext.createMediaStreamSource(mediaStream);
-            pcmNode = new AudioWorkletNode(audioContext, 'pcm-worklet');
-            pcmNode.port.onmessage = ({ data }) => {
-                if (ws && ws.readyState === WebSocket.OPEN) {
-                    let binaryString = '';
-                    const uint8 = new Uint8Array(data);
-                    for (let i = 0; i < uint8.length; i++) { binaryString += String.fromCharCode(uint8[i]); }
-                    const payload = { type: 'input_audio_buffer.append', audio: btoa(binaryString) };
-                    ws.send(JSON.stringify(payload));
-                }
-            };
-            source.connect(pcmNode);
-        }).catch(err => { console.error("Fehler beim Laden des AudioWorklet:", err); cleanup(); });
+        loadArchive();
     }
 
-    // --- 4. Q&A-Funktionalität (unverändert) ---
-    async function getAnswerForQuestion(question) {
-        const qaItem = document.createElement('div');
+    // ── Dokument-Upload ───────────────────────────────────────────────────────
+    if (documentUploadInput) {
+        documentUploadInput.addEventListener('change', async () => {
+            const files = Array.from(documentUploadInput.files);
+            for (const file of files) {
+                await uploadDocument(file);
+            }
+            documentUploadInput.value = ''; // Input zurücksetzen
+        });
+    }
+
+    async function uploadDocument(file) {
+        const formData = new FormData();
+        formData.append('document', file);
+
+        const preview = document.createElement('div');
+        preview.className = 'doc-item doc-uploading';
+        preview.textContent = file.name + ' (lädt…)';
+        if (uploadedDocsContainer) uploadedDocsContainer.appendChild(preview);
+
+        try {
+            const response = await fetch('upload_document.php', {
+                method: 'POST',
+                body:   formData
+            });
+            const data = await response.json();
+            if (!response.ok) throw new Error(data.error || 'Upload fehlgeschlagen');
+
+            uploadedDocuments.push(data.id);
+            preview.className   = 'doc-item doc-ready';
+            preview.textContent = data.name + ' ✓';
+            preview.dataset.docId = data.id;
+
+            // Löschen-Button
+            const removeBtn = document.createElement('button');
+            removeBtn.className = 'doc-remove-btn';
+            removeBtn.textContent = '✕';
+            removeBtn.onclick = () => {
+                uploadedDocuments = uploadedDocuments.filter(id => id !== data.id);
+                preview.remove();
+            };
+            preview.appendChild(removeBtn);
+        } catch (err) {
+            preview.className   = 'doc-item doc-error';
+            preview.textContent = file.name + ' – Fehler: ' + err.message;
+        }
+    }
+
+    // ── Q&A-Funktionalität (via Claude) ──────────────────────────────────────
+    async function getAnswerForQuestion(question, context) {
+        const qaItem    = document.createElement('div');
         qaItem.className = 'qa-item';
         const questionEl = document.createElement('div');
         questionEl.className = 'question';
         questionEl.textContent = question;
-        const answerEl = document.createElement('div');
+        const answerEl  = document.createElement('div');
         answerEl.className = 'answer loading';
-        answerEl.textContent = 'Antwort wird gesucht...';
+        answerEl.textContent = 'Antwort wird gesucht…';
         qaItem.appendChild(questionEl);
         qaItem.appendChild(answerEl);
         qaContainer.prepend(qaItem);
+
         try {
             const response = await fetch('answer_question.php', {
-                method: 'POST',
+                method:  'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ question: question })
+                body:    JSON.stringify({ question, context, model: aiModel })
             });
             const result = await response.json();
-            if (!response.ok) { throw new Error(result.error || 'Unbekannter Fehler'); }
+            if (!response.ok) throw new Error(result.error || 'Unbekannter Fehler');
             answerEl.textContent = result.answer;
             answerEl.classList.remove('loading');
         } catch (err) {
-            answerEl.textContent = `Fehler: ${err.message}`;
-            answerEl.style.color = '#ff6b6b';
+            answerEl.textContent = 'Fehler: ' + err.message;
+            answerEl.style.color  = '#ff6b6b';
+            answerEl.classList.remove('loading');
         }
     }
 
-    // --- 5. Archiv-Funktionalität (mit Anpassungen) ---
+    // ── Zusammenfassung (via Claude) ──────────────────────────────────────────
+    async function executeSummarization(text, prompt) {
+        const btn = document.activeElement?.id === 'reSummarizeBtn' ? reSummarizeBtn : summarizeBtn;
+        const origText = btn.textContent;
+        btn.disabled = true;
+        btn.textContent = 'Erstelle…';
+
+        try {
+            const response = await fetch('summarize.php', {
+                method:  'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body:    JSON.stringify({
+                    text,
+                    prompt,
+                    model:     aiModel,
+                    documents: uploadedDocuments
+                })
+            });
+            if (!response.ok) {
+                const err = await response.json().catch(() => ({}));
+                throw new Error(err.error || 'Server-Fehler: ' + response.statusText);
+            }
+            const summary = await response.json();
+            // Markdown-ähnliche Formatierung: **fett** und Zeilenumbrüche erhalten
+            summaryTextContainer.innerHTML = formatSummary(summary.text);
+            summaryModal.style.display = 'block';
+        } catch (err) {
+            alert('Fehler bei der Zusammenfassung: ' + err.message);
+        } finally {
+            btn.disabled = false;
+            btn.textContent = origText;
+        }
+    }
+
+    // Einfache Markdown-Formatierung für die Zusammenfassung
+    function formatSummary(text) {
+        return text
+            .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+            .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
+            .replace(/\n/g, '<br>');
+    }
+
+    summarizeBtn.onclick = () =>
+        executeSummarization(finalTranscriptSegments.join(' '), defaultSummaryPrompt);
+
+    reSummarizeBtn.onclick = () => {
+        archiveViewModal.style.display = 'none';
+        executeSummarization(archiveText.textContent, customPrompt.value);
+    };
+
+    // ── Speichern (Transkript + Audio) ────────────────────────────────────────
+    saveTranscriptBtn.onclick = async () => {
+        const fullText = finalTranscriptSegments.join('\n\n');
+        if (fullText.length < 1) {
+            alert('Kein Transkript zum Speichern vorhanden.');
+            return;
+        }
+
+        saveTranscriptBtn.disabled = true;
+        saveTranscriptBtn.textContent = 'Speichere…';
+
+        // Alle Audio-Chunks zu einer Datei zusammenführen
+        const audioMimeType = audioChunks.length > 0 ? audioChunks[0].type : 'audio/webm';
+        const audioBlob = new Blob(audioChunks, { type: audioMimeType });
+
+        const formData = new FormData();
+        formData.append('text', fullText);
+        const audioExt = audioMimeType.includes('mp4') ? 'mp4' : 'webm';
+        formData.append('audio', audioBlob, 'aufnahme.' + audioExt);
+
+        try {
+            const response = await fetch('save_session.php', {
+                method: 'POST',
+                body:   formData
+            });
+            const result = await response.json();
+            if (!response.ok) throw new Error(result.error || 'Unbekannter Serverfehler.');
+            saveTranscriptBtn.textContent = 'Gespeichert ✓';
+            localStorage.removeItem(LS_KEY);
+            loadArchive();
+        } catch (err) {
+            alert('Fehler beim Speichern: ' + err.message);
+            saveTranscriptBtn.disabled = false;
+            saveTranscriptBtn.textContent = 'Transkript & Audio speichern';
+        }
+    };
+
+    // ── Archiv ────────────────────────────────────────────────────────────────
     async function loadArchive() {
         try {
             const response = await fetch('archive_handler.php?action=list_files');
-            const files = await response.json();
+            const files    = await response.json();
             archiveList.innerHTML = '';
             files.forEach(file => {
-                const li = document.createElement('li');
+                const li   = document.createElement('li');
                 const date = new Date(file.date * 1000);
-                li.textContent = `Transkript vom ${date.toLocaleDateString('de-CH')} um ${date.toLocaleTimeString('de-CH')} Uhr`;
+                li.textContent    = 'Transkript vom ' + date.toLocaleDateString('de-CH') + ' um ' + date.toLocaleTimeString('de-CH') + ' Uhr';
                 li.dataset.filename = file.filename;
                 li.addEventListener('click', () => openTranscript(file.filename));
                 archiveList.appendChild(li);
             });
         } catch (err) {
-            console.error("Archiv konnte nicht geladen werden:", err);
+            console.error('Archiv konnte nicht geladen werden:', err);
             archiveList.innerHTML = '<li>Fehler beim Laden des Archivs.</li>';
         }
     }
 
     async function openTranscript(filename) {
         try {
-            const response = await fetch(`archive_handler.php?action=get_content&file=${encodeURIComponent(filename)}`);
-            const data = await response.json();
+            const response = await fetch('archive_handler.php?action=get_content&file=' + encodeURIComponent(filename));
+            const data     = await response.json();
             if (data.error) throw new Error(data.error);
 
-            const friendlyName = filename.replace('.txt', '').replace('transkript_', '').replace(/_/g, ' um ').replace('Uhr', '') + ' Uhr';
-            archiveTitle.textContent = `Archiviertes Transkript: ${friendlyName}`;
-            archiveText.textContent = data.content; // Originaltext anzeigen
-            customPrompt.value = defaultSummaryPrompt;
-            
-            // NEU: Dateinamen am Modal speichern für die Diarization
-            archiveViewModal.dataset.filename = filename;
-            
-            // NEU: Diarize-Button initialisieren
-            diarizeBtn.disabled = false;
-            diarizeBtn.textContent = 'Sprecher analysieren';
+            archiveTitle.textContent = 'Archiviertes Transkript: ' + filename.replace('transkript_', '').replace('.txt', '').replace(/_/g, ' ');
+            archiveText.textContent  = data.content;
+            customPrompt.value       = defaultSummaryPrompt;
 
             archiveViewModal.style.display = 'block';
         } catch (err) {
-            alert(`Fehler beim Öffnen des Transkripts: ${err.message}`);
+            alert('Fehler beim Öffnen des Transkripts: ' + err.message);
         }
     }
 
-    // NEU: Funktion zur Sprecheranalyse (Diarization)
-    diarizeBtn.onclick = async () => {
-        const filename = archiveViewModal.dataset.filename;
-        if (!filename) {
-            alert('Keine Datei für die Analyse ausgewählt.');
-            return;
-        }
-
-        const originalText = diarizeBtn.textContent;
-        diarizeBtn.disabled = true;
-        diarizeBtn.textContent = 'Analysiere...';
-        archiveText.textContent = 'Audiodatei wird zur Sprecheranalyse an OpenAI gesendet...';
-
-        try {
-            const response = await fetch(`diarize.php?file=${encodeURIComponent(filename)}`);
-            const result = await response.json();
-
-            if (!response.ok || result.error) {
-                throw new Error(result.error?.message || 'Unbekannter Fehler bei der Analyse.');
-            }
-
-            if (result.segments && result.segments.length > 0) {
-                // Ordne Sprecher-IDs den Labels A, B, C... zu
-                const speakerLabels = {};
-                let nextSpeakerLabel = 'A';
-                
-                const formattedText = result.segments.map(segment => {
-                    const speakerId = segment.speaker;
-                    if (!(speakerId in speakerLabels)) {
-                        speakerLabels[speakerId] = `Sprecher ${nextSpeakerLabel}`;
-                        nextSpeakerLabel = String.fromCharCode(nextSpeakerLabel.charCodeAt(0) + 1);
-                    }
-                    return `${speakerLabels[speakerId]}: ${segment.text.trim()}`;
-                }).join('\n');
-                
-                archiveText.textContent = formattedText;
-            } else {
-                archiveText.textContent = "Keine Sprecherinformationen gefunden. Das Transkript lautet:\n\n" + result.text;
-            }
-
-        } catch (err) {
-            alert(`Fehler bei der Sprecheranalyse: ${err.message}`);
-            // Bei Fehler den Originaltext wieder laden
-            openTranscript(filename);
-        } finally {
-            diarizeBtn.disabled = false;
-            diarizeBtn.textContent = originalText;
-        }
-    };
-
-
-    // --- 6. UI-Funktionen (mit Anpassungen beim Speichern) ---
-    async function executeSummarization(text, prompt) {
-        const btn = document.activeElement.id === 'reSummarizeBtn' ? reSummarizeBtn : summarizeBtn;
-        const originalText = btn.textContent;
-        btn.disabled = true;
-        btn.textContent = 'Erstelle...';
-        try {
-            const response = await fetch('summarize.php', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ text, prompt })
-            });
-            if (!response.ok) throw new Error(`Server-Fehler: ${response.statusText}`);
-            const summary = await response.json();
-            summaryTextContainer.innerText = summary.text;
-            summaryModal.style.display = 'block';
-        } catch (err) {
-            alert(`Fehler bei der Zusammenfassung: ${err.message}`);
-        } finally {
-            btn.disabled = false;
-            btn.textContent = originalText;
-        }
-    }
-
-    summarizeBtn.onclick = () => executeSummarization(finalTranscriptSegments.join(' '), defaultSummaryPrompt);
-    reSummarizeBtn.onclick = () => {
-        archiveViewModal.style.display = 'none';
-        executeSummarization(archiveText.textContent, customPrompt.value);
-    };
-
-    // NEU/GEÄNDERT: Speichert Audio und Text zusammen
-    saveTranscriptBtn.onclick = async () => {
-        const fullText = finalTranscriptSegments.join('\n\n');
-        if (fullText.length < 1 || audioChunks.length === 0) {
-            alert('Keine Daten zum Speichern vorhanden.');
-            return;
-        }
-
-        saveTranscriptBtn.disabled = true;
-        saveTranscriptBtn.textContent = 'Speichere...';
-
-        // Erstelle eine einzelne Audiodatei aus den Chunks
-        const audioBlob = new Blob(audioChunks, { type: 'audio/webm' });
-
-        // Sende beides (Audio und Text) an den Server
-        const formData = new FormData();
-        formData.append('text', fullText);
-        formData.append('audio', audioBlob, 'aufnahme.webm');
-
-        try {
-            // Beachte: Der Endpunkt wurde geändert
-            const response = await fetch('save_session.php', {
-                method: 'POST',
-                body: formData // Kein Content-Type Header bei FormData, der Browser setzt ihn korrekt
-            });
-            const result = await response.json();
-            if (!response.ok) { throw new Error(result.error || 'Unbekannter Serverfehler.'); }
-            saveTranscriptBtn.textContent = 'Gespeichert!';
-            loadArchive(); // Archiv neu laden, um die neue Datei anzuzeigen
-        } catch (err) {
-            alert(`Fehler beim Speichern: ${err.message}`);
-            saveTranscriptBtn.disabled = false;
-            saveTranscriptBtn.textContent = 'Transkript & Audio speichern';
-        }
-    };
-
+    // ── Text kopieren ─────────────────────────────────────────────────────────
     copySummaryBtn.onclick = async () => {
         try {
             await navigator.clipboard.writeText(summaryTextContainer.innerText);
-            copySummaryBtn.textContent = 'Kopiert! ✅';
+            copySummaryBtn.textContent = 'Kopiert ✓';
             setTimeout(() => { copySummaryBtn.textContent = 'Text kopieren'; }, 2000);
         } catch (err) {
-            console.error('Fehler beim Kopieren: ', err);
             alert('Konnte den Text nicht kopieren.');
         }
     };
 
-    // Logik zum Schliessen der Modals
-    summaryCloseBtn.onclick = () => summaryModal.style.display = 'none';
-    archiveCloseBtn.onclick = () => archiveViewModal.style.display = 'none';
+    // ── Modal-Logik ───────────────────────────────────────────────────────────
+    summaryCloseBtn.onclick  = () => { summaryModal.style.display = 'none'; };
+    archiveCloseBtn.onclick  = () => { archiveViewModal.style.display = 'none'; };
     window.onclick = (event) => {
-        if (event.target == summaryModal) { summaryModal.style.display = 'none'; }
-        if (event.target == archiveViewModal) { archiveViewModal.style.display = 'none'; }
+        if (event.target === summaryModal)    summaryModal.style.display = 'none';
+        if (event.target === archiveViewModal) archiveViewModal.style.display = 'none';
     };
 
-    // --- 7. Initialer Aufruf ---
+    // ── Initialisierung ───────────────────────────────────────────────────────
+    setStatus('idle', 'Bereit');
+    loadFromLocalStorage(); // Eventuell unterbrochene Session wiederherstellen
     loadArchive();
 });

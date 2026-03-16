@@ -11,7 +11,7 @@ header('Content-Type: application/json');
 
 // Verzeichnisse definieren und ggf. erstellen
 $transcriptDir = __DIR__ . '/transcripts/';
-$audioDir = __DIR__ . '/audio/';
+$audioDir      = __DIR__ . '/audio/';
 
 if (!is_dir($transcriptDir)) {
     mkdir($transcriptDir, 0775, true);
@@ -28,7 +28,7 @@ if (!isset($_POST['text']) || !isset($_FILES['audio'])) {
 }
 
 $transcriptText = $_POST['text'];
-$audioFile = $_FILES['audio'];
+$audioFile      = $_FILES['audio'];
 
 // Fehler beim Upload der Audiodatei prüfen
 if ($audioFile['error'] !== UPLOAD_ERR_OK) {
@@ -37,13 +37,21 @@ if ($audioFile['error'] !== UPLOAD_ERR_OK) {
     exit;
 }
 
+// Dateiendung anhand des MIME-Typs bestimmen (iOS → mp4, andere → webm)
+$mimeType  = mime_content_type($audioFile['tmp_name']);
+$audioExt  = match(true) {
+    str_contains($mimeType, 'mp4') || str_contains($mimeType, 'mpeg') => 'mp4',
+    str_contains($mimeType, 'ogg')                                    => 'ogg',
+    default                                                            => 'webm',
+};
+
 // Dateinamen generieren (basierend auf Datum und Zeit)
 date_default_timezone_set('Europe/Zurich');
-$dateString = date('Y-m-d_H-i-s');
+$dateString  = date('Y-m-d_H-i-s');
 $baseFilename = "transkript_{$dateString}";
 
 $transcriptPath = $transcriptDir . $baseFilename . '.txt';
-$audioPath = $audioDir . $baseFilename . '.webm';
+$audioPath      = $audioDir . $baseFilename . '.' . $audioExt;
 
 // 1. Textdatei speichern
 $saveTextSuccess = file_put_contents($transcriptPath, $transcriptText);
@@ -52,15 +60,15 @@ $saveTextSuccess = file_put_contents($transcriptPath, $transcriptText);
 $moveAudioSuccess = move_uploaded_file($audioFile['tmp_name'], $audioPath);
 
 if ($saveTextSuccess !== false && $moveAudioSuccess) {
-    echo json_encode(['success' => true, 'message' => 'Transkript und Audio erfolgreich gespeichert.', 'filename' => $baseFilename]);
+    echo json_encode([
+        'success'  => true,
+        'message'  => 'Transkript und Audio erfolgreich gespeichert.',
+        'filename' => $baseFilename
+    ]);
 } else {
-    // Falls ein Fehler auftritt, versuchen, bereits erstellte Dateien zu löschen
-    if (file_exists($transcriptPath)) {
-        unlink($transcriptPath);
-    }
-    if (file_exists($audioPath)) {
-        unlink($audioPath);
-    }
+    // Falls ein Fehler auftritt, bereits erstellte Dateien aufräumen
+    if (file_exists($transcriptPath)) unlink($transcriptPath);
+    if (file_exists($audioPath)) unlink($audioPath);
     http_response_code(500);
     echo json_encode(['error' => 'Fehler beim Speichern der Dateien auf dem Server.']);
 }
